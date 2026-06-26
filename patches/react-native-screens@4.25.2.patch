@@ -1,0 +1,300 @@
+diff --git a/ios/RNSScreen.mm b/ios/RNSScreen.mm
+index 69d4d9a4704a7bef3fa207de2dbb2d5119846ccb..816fb2bd551935949283c3b787b064b81dc4686f 100644
+--- a/ios/RNSScreen.mm
++++ b/ios/RNSScreen.mm
+@@ -1588,6 +1588,25 @@ - (void)viewDidDisappear:(BOOL)animated
+   }
+ }
+ 
++// PATCHED (fitloop): see RNSTabsScreenViewController. When a tab hosts a
++// nested stack, UIKit may resolve the bottom-edge content scroll view (which
++// drives iOS 26 `tabBarMinimizeBehavior`) against the visible stack screen's
++// view controller rather than the tab root. UIKit's automatic detection can't
++// reach UIScrollViews nested in a React Native screen tree, so fall back to a
++// breadth-first search. Restricted to the bottom edge: top-edge resolution
++// stays untouched so navigation-bar behaviors are unaffected.
++- (UIScrollView *)contentScrollViewForEdge:(NSDirectionalRectEdge)edge
++{
++  UIScrollView *scrollView = [super contentScrollViewForEdge:edge];
++  if (scrollView != nil) {
++    return scrollView;
++  }
++  if (edge == NSDirectionalRectEdgeBottom) {
++    return [RNSScrollViewFinder findScrollViewBreadthFirstFrom:self.view];
++  }
++  return nil;
++}
++
+ - (void)viewDidLayoutSubviews
+ {
+   [super viewDidLayoutSubviews];
+diff --git a/ios/helpers/scroll-view/RNSScrollViewFinder.h b/ios/helpers/scroll-view/RNSScrollViewFinder.h
+index 04d40b38bad73bedd79c6aa8b85125dc79093db7..3514f8f118b9e8d4bc6a1463ef22703f0435151f 100644
+--- a/ios/helpers/scroll-view/RNSScrollViewFinder.h
++++ b/ios/helpers/scroll-view/RNSScrollViewFinder.h
+@@ -25,4 +25,15 @@
+  */
+ + (nullable UIScrollView *)findContentScrollViewWithDelegatingToProvider:(nullable UIView *)view;
+ 
++/**
++ * PATCHED (fitloop): breadth-first search for the first vertically-scrollable
++ * UIScrollView descendant. Unlike the first-descendant-chain walk above, this
++ * finds scroll views in real React Native screens (styled wrappers, headers,
++ * virtualized lists like FlashList/LegendList), which UIKit's automatic
++ * content-scroll-view detection cannot reach — leaving
++ * `tabBarMinimizeBehavior` inert. Horizontal-only scrollers (carousels) are
++ * skipped so the tab bar tracks vertical scrolling.
++ */
+++ (nullable UIScrollView *)findScrollViewBreadthFirstFrom:(nullable UIView *)view;
++
+ @end
+diff --git a/ios/helpers/scroll-view/RNSScrollViewFinder.mm b/ios/helpers/scroll-view/RNSScrollViewFinder.mm
+index 2434c612951a40bd1ecfcc476acebb9a9a6b500e..0bbacc799311439b3d488347cf7da674d6acefc9 100644
+--- a/ios/helpers/scroll-view/RNSScrollViewFinder.mm
++++ b/ios/helpers/scroll-view/RNSScrollViewFinder.mm
+@@ -41,4 +41,39 @@ + (nullable UIScrollView *)findContentScrollViewWithDelegatingToProvider:(nullab
+   return nil;
+ }
+ 
++// PATCHED (fitloop): see header. Bounded BFS so a pathological tree can't hang
++// the main thread; typical screens resolve within the first few levels.
+++ (nullable UIScrollView *)findScrollViewBreadthFirstFrom:(nullable UIView *)view
++{
++  if (view == nil) {
++    return nil;
++  }
++
++  static const NSUInteger kMaxVisitedViews = 2000;
++  NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:view];
++  NSUInteger index = 0;
++
++  while (index < queue.count && queue.count < kMaxVisitedViews) {
++    UIView *current = queue[index++];
++
++    if ([current isKindOfClass:UIScrollView.class]) {
++      UIScrollView *scrollView = static_cast<UIScrollView *>(current);
++      // Skip horizontal-only scrollers (carousels) — minimize should track
++      // vertical scrolling. Unmeasured (zero contentSize) scroll views pass,
++      // since the main list may not be laid out when UIKit first asks.
++      BOOL isHorizontalOnly = scrollView.contentSize.width > scrollView.bounds.size.width &&
++          scrollView.contentSize.height <= scrollView.bounds.size.height;
++      if (!isHorizontalOnly) {
++        return scrollView;
++      }
++      // Do not descend into a skipped horizontal scroller.
++      continue;
++    }
++
++    [queue addObjectsFromArray:current.subviews];
++  }
++
++  return nil;
++}
++
+ @end
+diff --git a/ios/tabs/bottom-accessory/RNSTabsBottomAccessoryComponentView.mm b/ios/tabs/bottom-accessory/RNSTabsBottomAccessoryComponentView.mm
+index 47706c442582322e3e4ea75b22ba960db9048ea2..17b3324d7d9ffec1b925f7bf465dcb5f2fda21d3 100644
+--- a/ios/tabs/bottom-accessory/RNSTabsBottomAccessoryComponentView.mm
++++ b/ios/tabs/bottom-accessory/RNSTabsBottomAccessoryComponentView.mm
+@@ -72,9 +72,35 @@ - (void)initState
+ - (void)didMoveToWindow
+ {
+   if (self.window != nil) {
++    // PATCHED (fitloop): leaving the window (e.g. a full-screen push covering
++    // the tab bar) invalidates and NILS the helper + shadow proxy below, but
++    // upstream never recreated them on re-entry — registerForAccessoryFrameChanges
++    // was messaged at nil, so trait/frame callbacks and content-view switching
++    // were permanently dead afterwards (the accessory froze on whichever copy
++    // was last visible). Recreate them when re-attaching. The content views'
++    // own didMoveToWindow runs after this (window changes propagate top-down),
++    // so they re-register into the fresh helper.
++    if (@available(iOS 26, *)) {
++      if (_helper == nil) {
++        _helper = [[RNSTabsBottomAccessoryHelper alloc] initWithBottomAccessoryView:self];
++      }
++      if (_shadowStateProxy == nil) {
++        _shadowStateProxy = [[RNSTabsBottomAccessoryShadowStateProxy alloc] initWithBottomAccessoryView:self];
++      }
++    }
+     [_helper registerForAccessoryFrameChanges];
+   } else {
+-    [self invalidate];
++    // PATCHED (fitloop): lighter teardown than [self invalidate] — keep the
++    // Fabric _state alive across detach/reattach. Only RN can re-deliver it
++    // (via updateState on a new commit), so resetting it here left the revived
++    // shadow proxy with nothing to write accessory frame updates into. True
++    // unmount still fully invalidates via RNSTabsHostComponentView.
++    if (@available(iOS 26, *)) {
++      [_helper invalidate];
++      _helper = nil;
++      [_shadowStateProxy invalidate];
++      _shadowStateProxy = nil;
++    }
+   }
+ }
+ 
+diff --git a/ios/tabs/bottom-accessory/RNSTabsBottomAccessoryHelper.mm b/ios/tabs/bottom-accessory/RNSTabsBottomAccessoryHelper.mm
+index d532ba17462b8b04bcb693eac969998c42369e2f..3f9ee3630850315e54ec50f8b1d482a56c6bcf0f 100644
+--- a/ios/tabs/bottom-accessory/RNSTabsBottomAccessoryHelper.mm
++++ b/ios/tabs/bottom-accessory/RNSTabsBottomAccessoryHelper.mm
+@@ -78,20 +78,31 @@ - (void)setContentView:(RNSTabsBottomAccessoryContentComponentView *)contentView
+ 
+ - (void)handleContentViewVisibilityForEnvironmentIfNeeded
+ {
+-  if (!self.isContentViewSwitchingWorkaroundActive) {
+-    return;
+-  }
+-
+-  switch (self->_bottomAccessoryView.traitCollection.tabAccessoryEnvironment) {
+-    case UITabAccessoryEnvironmentInline:
+-      _regularContentView.layer.opacity = 0.0;
+-      _inlineContentView.layer.opacity = 1.0;
+-      break;
+-    default:
+-      _regularContentView.layer.opacity = 1.0;
+-      _inlineContentView.layer.opacity = 0.0;
+-      break;
+-  }
++  // PATCHED (fitloop): upstream toggled only layer.opacity and required BOTH
++  // content views to be registered before acting. Failure modes on device:
++  // 1. RN's invalidateLayer resets layer.opacity from props on arbitrary
++  //    commits, re-showing the off-environment view — which is stacked
++  //    absoluteFill ON TOP of the active one, so it draws over it and swallows
++  //    every touch via hit-testing.
++  // 2. The both-registered early-return left a lone registered view fully
++  //    visible until its sibling registered.
++  // Use `hidden` (never touched by invalidateLayer, excluded from hit-testing)
++  // and apply to whichever views are registered (messages to nil are no-ops).
++  //
++  // The swap is an INSTANT snap, deliberately not animated: the app renders
++  // identical content in both copies (one adaptive layout), so the swap is
++  // invisible — while a fade overlapping UIKit's container morph and RN's
++  // async re-layout reads as flicker.
++  BOOL isInline =
++      self->_bottomAccessoryView.traitCollection.tabAccessoryEnvironment == UITabAccessoryEnvironmentInline;
++
++  UIView *show = isInline ? _inlineContentView : _regularContentView;
++  UIView *hide = isInline ? _regularContentView : _inlineContentView;
++
++  show.hidden = NO;
++  show.alpha = 1.0;
++  hide.hidden = YES;
++  hide.alpha = 1.0;
+ }
+ 
+ #endif // REACT_NATIVE_VERSION_MINOR >= 82
+@@ -181,6 +192,14 @@ - (void)notifyWrapperViewFrameHasChanged
+   // We use self.nativeWrapperView because it has both the size and the origin
+   // that we want to send to the ShadowNode.
+   [_bottomAccessoryView.shadowStateProxy updateShadowStateWithFrame:self.nativeWrapperView.frame];
++
++  // PATCHED (fitloop): the wrapper frame changes on every regular <-> inline
++  // move, so re-evaluate content-view visibility here as well. The one-shot
++  // UITraitTabAccessoryEnvironment callback is occasionally missed during the
++  // minimize morph, leaving the regular copy visible inside the inline pill
++  // (or vice versa); this KVO fires reliably on each transition (and once on
++  // registration via NSKeyValueObservingOptionInitial) and self-corrects it.
++  [self handleContentViewVisibilityForEnvironmentIfNeeded];
+ #endif // REACT_NATIVE_VERSION_MINOR < 82
+ }
+ 
+diff --git a/ios/tabs/screen/RNSTabsScreenViewController.mm b/ios/tabs/screen/RNSTabsScreenViewController.mm
+index b2737706a0cc48f8985d30d3798f655c95a9c182..067e02d03742a08a0716fcee1d5956582c2545c2 100644
+--- a/ios/tabs/screen/RNSTabsScreenViewController.mm
++++ b/ios/tabs/screen/RNSTabsScreenViewController.mm
+@@ -4,7 +4,11 @@
+ #import "RNSTabBarController.h"
+ #import "UIScrollView+RNScreens.h"
+ 
+-@implementation RNSTabsScreenViewController
++@implementation RNSTabsScreenViewController {
++  // PATCHED (fitloop): last scroll view pushed to UIKit via
++  // setContentScrollView:forEdge:. See -updateTabBarObservedContentScrollViewIfNeeded.
++  __weak UIScrollView *_observedTabBarContentScrollView;
++}
+ 
+ - (nullable RNSTabBarController *)findTabBarController
+ {
+@@ -36,6 +40,10 @@ - (void)viewDidAppear:(BOOL)animated
+ {
+   [super viewDidAppear:animated];
+   [self.tabScreenComponentView.reactEventEmitter emitOnDidAppear];
++  // PATCHED (fitloop): re-push on every appearance so a re-presented tab (e.g.
++  // tab switch back) re-registers its content scroll view instead of leaving
++  // UIKit on a stale/nil resolution from an earlier pull.
++  [self updateTabBarObservedContentScrollViewIfNeeded];
+ }
+ 
+ - (void)viewWillDisappear:(BOOL)animated
+@@ -76,6 +84,9 @@ - (void)didMoveToParentViewController:(UIViewController *)parent
+ 
+   [tabBarCtrl setNeedsUpdateOfTabBarAppearance:true];
+   [tabBarCtrl updateTabBarAppearanceIfNeeded];
++  // PATCHED (fitloop): register the content scroll view for tab-bar minimize
++  // once this controller is attached to the tab bar controller.
++  [self updateTabBarObservedContentScrollViewIfNeeded];
+ }
+ 
+ - (void)setTabsSpecialEffectsDelegate:(id<RNSTabsSpecialEffectsSupporting>)delegate
+@@ -106,6 +117,61 @@ - (bool)tabScreenSelectedRepeatedly
+   return false;
+ }
+ 
++// PATCHED (fitloop): UIKit resolves the scroll view that drives
++// `tabBarMinimizeBehavior` (iOS 26 tab-bar minimize + inline accessory) by
++// asking the selected tab's view controller for its bottom-edge content scroll
++// view. UIKit's automatic detection cannot find UIScrollViews nested in a
++// React Native screen tree (styled wrappers, headers, virtualized lists like
++// FlashList/LegendList, nested stack navigators), so minimize never engages.
++// Fall back to a breadth-first search of the currently attached content.
++- (UIScrollView *)contentScrollViewForEdge:(NSDirectionalRectEdge)edge
++{
++  UIScrollView *scrollView = [super contentScrollViewForEdge:edge];
++  if (scrollView != nil) {
++    return scrollView;
++  }
++  if (edge == NSDirectionalRectEdgeBottom) {
++    return [RNSScrollViewFinder findScrollViewBreadthFirstFrom:self.view];
++  }
++  return nil;
++}
++
++- (void)viewDidLayoutSubviews
++{
++  [super viewDidLayoutSubviews];
++  // PATCHED (fitloop): catch a list that mounts after viewDidAppear. Cheap once
++  // resolved — skips the BFS while a scroll view is already registered;
++  // re-resolution happens on appear / parent-add, and when the weak ref clears
++  // on unmount.
++  if (_observedTabBarContentScrollView == nil) {
++    [self updateTabBarObservedContentScrollViewIfNeeded];
++  }
++}
++
++// PATCHED (fitloop): push the resolved content scroll view to UIKit rather than
++// relying only on the contentScrollViewForEdge: pull above. UIKit pulls that
++// override once, early, and caches the result; in a Release build it resolves
++// before the nested LegendList/ScrollView has mounted, caches nil, and never
++// re-queries — so the tab bar never minimizes (it works in dev only because
++// dev-mode re-render/layout churn forces a re-pull). setContentScrollView:
++// forEdge: actively (re)registers the scroll view; combined with the re-runs on
++// appear / parent-add / first layout, a late-mounting list still registers.
++// Deduped via _observedTabBarContentScrollView; bottom edge only (top/nav
++// behaviors untouched).
++- (void)updateTabBarObservedContentScrollViewIfNeeded
++{
++#if !TARGET_OS_TV
++  if (@available(iOS 26.0, *)) {
++    UIScrollView *resolvedScrollView = [RNSScrollViewFinder findScrollViewBreadthFirstFrom:self.view];
++    if (resolvedScrollView == nil || _observedTabBarContentScrollView == resolvedScrollView) {
++      return;
++    }
++    _observedTabBarContentScrollView = resolvedScrollView;
++    [self setContentScrollView:resolvedScrollView forEdge:NSDirectionalRectEdgeBottom];
++  }
++#endif // !TARGET_OS_TV
++}
++
+ #if !TARGET_OS_TV
+ 
+ - (RNSOrientation)evaluateOrientation
